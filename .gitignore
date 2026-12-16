@@ -1,26 +1,19 @@
-# Environment variables and secrets
-.env
-.env.*
-!.env.example
+# Proxmox backups and virtual disk images
+vzdump-*
+*.vma
+*.vma.*
+*.qcow2
+*.vmdk
+*.raw
+*.iso
 
-# Private keys and certificates
-*.pem
-*.key
-*.p12
-*.pfx
-id_rsa
-id_ed25519
+# Copies of Proxmox's private config directory (keys, 2FA secrets, API tokens)
+priv/
 
-# VPN configurations
-*.ovpn
+# WireGuard configs and Tailscale node state (both contain private keys)
+wg*.conf
+tailscaled.state
 
-# Terraform state
-*.tfstate
-*.tfstate.*
-
-# Temporary files
-*.log
-*.bak
-*.swp
-*~
-.DS_Store
+# Further private key formats
+id_ecdsa
+*.ppk

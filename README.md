@@ -109,7 +109,51 @@ The main limits of the current hardware are:
 
 ## Virtual Machines and Containers
 
-To be documented.
+The server currently runs ten LXC containers. Each workload has a container of its own, so services can be started, stopped, resourced and rebuilt independently, and a problem in one doesn't directly affect the others.
+
+### Guest Inventory
+
+| ID | Name | Type | vCPU / RAM | Purpose | Storage pool access |
+|---|---|---|---|---|---|
+| 102 | nas | LXC | 2 / 1 GiB | Samba file sharing | Whole pool |
+| 103 | monitoring | LXC | 1 / 768 MiB | Uptime Kuma service monitoring | None |
+| 104 | navidrome | LXC | 2 / 1 GiB | Navidrome music streaming | Music folder only |
+| 105 | downloader | LXC | 2 / 1 GiB | qBittorrent, running behind the Mullvad VPN client | Media folder and whole pool |
+| 106 | jellyfin | LXC | 3 / 2 GiB | Jellyfin media server with hardware transcoding | Media folder, **read-only** |
+| 107 | media-arr | LXC (Docker) | 2 / 3 GiB | Radarr, Sonarr, Lidarr, Prowlarr, Seerr and Byparr | Whole pool |
+| 108 | homarr | LXC (Docker) | 1 / 1 GiB | Homarr service dashboard | None |
+| 109 | nextcloud | LXC (Docker) | 2 / 2 GiB | Nextcloud with PostgreSQL 17 and Redis | Personal folder only |
+| 110 | slskd | LXC | 2 / 1 GiB | slskd (Soulseek client) | Its own download folder only |
+| 111 | excalidraw | LXC (Docker) | 2 / 1.5 GiB | Excalidash collaborative whiteboard | Its own data and backup folders only |
+
+All ten containers run Debian 13. Two older containers, a Minecraft server and a modpack host (IDs 100 and 101), have been retired and shut down temporarily due to out of use.
+
+<!-- ![Proxmox List](images/proxmox-list.png) -->
+
+### Why LXC Containers?
+
+The services are Linux applications that don't need a kernel of their own, so I run them in **LXC containers** rather than full virtual machines. A container shares the host's kernel, which means it starts in seconds and uses very little memory beyond the application itself. That matters on a host with 16 GB of RAM. A virtual machine remains the better choice for workloads that need their own kernel, a different operating system, or stronger separation from the host.
+
+### Docker Inside Containers
+
+Four containers (media-arr, homarr, nextcloud and excalidraw) run their applications with Docker, because those projects are distributed and maintained primarily as Docker images. Running Docker inside an LXC container needs the `nesting` and `keyctl` features enabled for that container only. This keeps each Docker stack inside its own container rather than sharing a single Docker host, so the Nextcloud stack and the media stack, for example, stay separate.
+
+The remaining services (Samba, Uptime Kuma, Navidrome, qBittorrent, Jellyfin and slskd) are installed natively as systemd services inside their containers.
+
+### Isolation and Access Decisions
+
+Every container on the host is unprivileged. In an unprivileged container, the root user inside is mapped to an ordinary, unprivileged user ID on the host, so a process that managed to escape its container still wouldn't have root privileges on the host itself. Some services, such as hardware transcoding and VPN clients, would have been easier to set up in privileged containers, but I chose to keep them all unprivileged and work around the restrictions instead.
+
+The same thinking applies to storage. Rather than giving every container access to the whole storage pool, I bind-mount only the folder each service actually needs. Navidrome can see only the music folder, Nextcloud only the personal folder, and slskd only its own download folder. The only services with access to the whole pool are Samba, the downloader and the media management stack, because their job is to manage files across the library. Jellyfin only ever needs to read media, so its mount is read-only. Even if Jellyfin were compromised or misbehaved, it couldn't modify, delete or encrypt the library.
+
+Where a container needs access to hardware, I pass through only the specific device it requires. Jellyfin is given the integrated GPU's render device (`/dev/dri/renderD128`), with group permissions that match the container's user mapping, which is enough for hardware transcoding. The containers that run VPN clients are given only the `/dev/net/tun` device. This keeps each container's access as narrow as possible without resorting to privileged mode.
+
+### Resource Allocation
+
+The CPU and memory figures above are limits rather than reservations. Together they add up to more than the host physically has, which is normal for containers, because services rarely peak at the same time. Each container has a small swap allowance. All the active containers start automatically at boot, and the services that depend on others start up in a set order.
+
+Container system disks are thin-provisioned on the NVMe SSD, with sizes ranging from 8 GB for most containers to 24 GB for the larger applications. Bulk data such as media and personal files lives on the storage pool instead, which keeps the system disks small.
+
 
 ## Network Architecture
 

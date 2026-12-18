@@ -154,10 +154,83 @@ The CPU and memory figures above are limits rather than reservations. Together t
 
 Container system disks are thin-provisioned on the NVMe SSD, with sizes ranging from 8 GB for most containers to 24 GB for the larger applications. Bulk data such as media and personal files lives on the storage pool instead, which keeps the system disks small.
 
-
 ## Network Architecture
 
-To be documented.
+The homelab is connected to my student accommodation's shared network, which I don't manage. I have no access to the router and no control over how the network is segmented, and the same network is used by other residents. The connection also sits behind carrier-grade NAT (CGNAT), so there's no public IPv4 address to forward ports to, even in principle. Because of this, the network design is built almost entirely inside the Proxmox host, where I do have full control.
+
+### Physical Connectivity
+
+My room came with a wall-mounted access point, connected by a short Ethernet cable and powered over that same link. There was no spare network port, so to get wired connectivity I unplugged that cable from the access point and joined it to a second cable with an inline coupler, which runs into the TP-Link LS108GP switch in the rack. A cable from one of the switch's PoE+ ports then goes back to the access point, which keeps it powered and working as before. The switch now distributes the accommodation's connection to the server and any other wired devices, while the access point carries on providing Wi-Fi.
+
+I used an unmanaged switch out of necessity rather than preference. The accommodation network automatically blocks managed switches, which rules out VLANs and any other segmentation at the switch level. This is one of the main reasons segmentation in the homelab happens in software on the host instead.
+
+<!-- ![Rack Network Cabling](images/network-cabling.jpg) -->
+
+### Topology
+
+```mermaid
+flowchart LR
+    INET(("Internet"))
+    subgraph ACC["Accommodation network (shared, provider-managed, behind CGNAT)"]
+        WALL["Room Ethernet feed"]
+        AP["Accommodation access point"]
+    end
+    subgraph RACK["Homelab rack"]
+        SW["TP-Link LS108GP<br/>unmanaged PoE+ switch"]
+        subgraph HOST["Proxmox host"]
+            VMBR0["vmbr0<br/>bridged to nic0"]
+            NAT{{"NAT and IP forwarding"}}
+            VMBR1["vmbr1: 10.50.0.1/24<br/>internal only"]
+            TS["tailscale0<br/>subnet router"]
+        end
+        CT["Containers<br/>10.50.0.0/24"]
+    end
+    CLIENTS["My devices<br/>(desktop, phone, streaming PC)"]
+    MULLVAD(("Mullvad VPN"))
+
+    INET --- WALL -->|"via inline coupler"| SW
+    SW -->|"PoE+ power and data"| AP
+    SW --- VMBR0
+    VMBR0 --- NAT --- VMBR1 --- CT
+    CLIENTS -.->|"Tailscale (WireGuard)"| TS
+    TS --- VMBR1
+    CT -.->|"download traffic"| MULLVAD
+```
+
+
+### Bridges and Addressing
+
+| Interface | Configuration | Role |
+|---|---|---|
+| `nic0` | Intel I219-LM, 1 GbE | The single physical uplink |
+| `vmbr0` | Bridged to `nic0`, static address on the accommodation network | Host connectivity and the route out to the internet |
+| `vmbr1` | `10.50.0.1/24`, no physical ports | Internal network for every container |
+| `tailscale0` | Tailscale, advertising `10.50.0.0/24` | Remote access to the host and containers |
+
+The host has two Linux bridges. `vmbr0` is bridged to the physical network port and gives the host itself an address on the accommodation network. `vmbr1` has no physical port at all. It exists only inside the host, and every container is attached to it with a static address in `10.50.0.0/24` and the host (`10.50.0.1`) as its gateway. None of the containers are connected directly to the accommodation network.
+
+IP forwarding is enabled on the host, which allows it to route packets between its interfaces. It does two jobs here. It lets containers reach the internet, with the host masquerading their traffic from `10.50.0.0/24` as it leaves through `vmbr0`. It also lets traffic arriving over Tailscale be passed on to the containers on `vmbr1`. To the accommodation network, the whole homelab appears as a single device. Other devices there have no address or route for the containers, so in normal use the services can only be reached through Tailscale. NAT isn't a security control in its own right, though. It hides the internal network rather than actively blocking access to it, which is why host-level filtering also matters. This gives me a private network that I fully control, with its own addressing, layered on top of a network that I don't.
+
+### Remote Access
+
+With no router access and CGNAT upstream, port forwarding simply isn't possible, and I wouldn't want to expose these services directly to the internet anyway. All remote access therefore goes through Tailscale, a mesh VPN built on WireGuard. The Proxmox host is configured as a Tailscale subnet router advertising `10.50.0.0/24`. Any of my devices signed in to my tailnet can reach a container by its internal address from anywhere, as if it were on the same network, and the traffic is encrypted between the device and the host. Tailscale establishes its connections outbound and handles NAT traversal itself, falling back to its relay servers when a direct path isn't possible. That's what makes it work from behind CGNAT without any inbound ports. Access to the tailnet itself is tied to my GitHub account, which is protected by multi-factor authentication.
+
+A few containers also run Tailscale themselves, which gives them their own identity on the tailnet. Excalidraw uses this to publish its web interface with Tailscale Serve. The application listens only on the container's loopback interface, and Tailscale makes it available to my tailnet over HTTPS with a valid certificate. Nothing else on the network can reach the application directly.
+
+CGNAT caused problems when I wanted to host a game server for friends, because there was no way to accept inbound connections directly. My workaround was a WireGuard tunnel to an external VPS, which had a public address and passed traffic through the tunnel to the server. That game server has since been retired. The tunnel is no longer in use and is due to be removed.
+
+### VPN Routing for Downloads
+
+Traffic from the two download services leaves through Mullvad VPN rather than directly through the accommodation's connection. The qBittorrent container runs the Mullvad client itself, while the slskd container sends its traffic through a Mullvad exit node via Tailscale. Both approaches mean this traffic doesn't appear to come from the accommodation's internet connection and running the VPN inside the container affects only that service rather than the whole host.
+
+### DNS
+
+The Proxmox host currently uses the accommodation network's DNS resolver. There's no internal DNS server, so I reach services by their internal IP addresses or their Tailscale names.
+
+I'm exploring other DNS options, but none of them is in place yet. Relying on the accommodation's resolver means the network operator can see every domain the homelab looks up, and I have no control over how it filters or answers queries. Running my own resolver in a container would let me forward queries upstream over encrypted DNS (DNS over HTTPS or TLS), so that they can't be read on the local network. It would also let me block known malicious and tracking domains, and give services proper internal names in place of IP addresses. A local cache would make repeated lookups faster, although whether this improves speed overall would depend on the upstream provider and is something I'd need to measure rather than assume.
+
+The network restrictions don't stand in the way of this. I can't change the DNS server that the accommodation network hands out, but I don't need to. The containers already use addresses I assign on `vmbr1`, so they could point at an internal resolver directly. My own devices could use it through Tailscale's DNS settings, which push a chosen resolver to every device on the tailnet wherever it's connected. The one thing I'd need to check is whether the accommodation network allows encrypted DNS to leave the network. DNS over TLS uses a dedicated port that restrictive networks sometimes block, whereas DNS over HTTPS travels on the same port as ordinary web traffic and is much harder to block.
+
 
 ## Security Architecture
 

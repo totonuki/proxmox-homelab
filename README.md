@@ -234,12 +234,166 @@ The network restrictions don't stand in the way of this. I can't change the DNS 
 
 ## Security Architecture
 
-To be documented.
+The homelab has no public-facing services, but that doesn't make it a closed system. It sits on a shared network alongside other residents, runs a large number of community-maintained applications, and holds personal data. This section sets out what I'm protecting against, which controls are in place, and where the gaps are. I audited my own configuration while writing this documentation, and the weaknesses it turned up are recorded here alongside the strengths.
+
+### Threat Model
+
+| Threat | Why it's relevant |
+|---|---|
+| Other devices on the shared accommodation network | I don't control the network or who is connected to it |
+| A compromised self-hosted application | Many services, built from community images, several of which track `:latest` tags |
+| Theft of credentials or takeover of an account | My Tailscale and administrator credentials give access to everything |
+| Loss of data through drive failure, mistakes or ransomware | The storage pool has no redundancy and holds irreplaceable personal files |
+| Physical access or theft | The server is in a shared building |
+
+### Implemented Controls
+
+The most significant control is that nothing is exposed to the internet. CGNAT would make port forwarding impossible anyway, but I wouldn't choose it even if it were available. Every service is reached through Tailscale, and joining my tailnet requires signing in with my GitHub account, which is protected by multi-factor authentication. The containers sit on an internal network behind NAT rather than on the accommodation network, and the Samba file share listens only on its internal address.
+
+Inside the host, the containers are kept apart and given as little access as they need. Every container is unprivileged, so root inside a container doesn't correspond to root on the host. Storage is bind-mounted per service rather than shared wholesale, and Jellyfin's media mount is read-only. Hardware access is limited to the specific device a container needs. The Homarr dashboard reads data from Proxmox through a dedicated user and a privilege-separated API token, both restricted to the read-only `PVEAuditor` role. A compromised dashboard could see the state of the hypervisor but couldn't change anything.
+
+Excalidraw is published using the pattern I'd like to extend to everything else. The application listens only on its container's loopback interface, and Tailscale Serve makes it available on the tailnet over HTTPS with a valid certificate. Download traffic is routed through Mullvad VPN, and every self-hosted service has its own login. The host's systemd journal is persistent, so logs survive a reboot.
+
+### Control Status
+
+| Area | Control | Status |
+|---|---|---|
+| Exposure | No services exposed to the internet; all access via Tailscale | Implemented |
+| Segmentation | Containers on an internal NAT network, not on the shared network | Implemented |
+| Isolation | All containers unprivileged | Implemented |
+| Least privilege | Per-service bind mounts; Jellyfin media mounted read-only | Implemented |
+| Least privilege | Read-only Proxmox user and API token for the dashboard | Implemented |
+| Least privilege | Device passthrough instead of privileged containers | Implemented |
+| Authentication | Tailscale identity through GitHub with MFA; individual logins per service | Implemented |
+| Secure publishing | Excalidraw on loopback only, served over HTTPS with Tailscale Serve | Implemented |
+| Privacy | Download traffic routed through Mullvad | Implemented |
+| Logging | Persistent systemd journal on the host | Implemented |
+| Monitoring | Uptime Kuma service checks; `smartd` disk monitoring | Partial (no alerts are sent) |
+| Patch management | Manual updates of the host, containers and Docker images | Partial (no automation) |
+| Host firewall | `iptables` forwarding rules for the internal network | Partial (written but not enforced) |
+| Tailnet access control | Tailscale access policy | Partial (default allow-all policy) |
+| Authentication | Two-factor authentication for Proxmox `root` | Planned |
+| SSH hardening | Key-only authentication, no root password login | Planned |
+| Proxmox firewall | Datacentre and host firewall rules | Planned |
+| Alerting | Notifications by email, Discord or text | Planned |
+| Encryption at rest | Disk encryption | Not implemented |
+
+### Findings From My Own Review
+
+The most instructive finding was a firewall configuration that looked right but wasn't doing its job. The host's `FORWARD` chain has rules allowing containers to make outbound connections, and accepting traffic from the accommodation network into the internal network only when it belongs to an existing connection. However, the chain's default policy is `ACCEPT`, so any packet that doesn't match a rule is let through anyway. The rule that was meant to block new inbound connections therefore blocks nothing. Containers are hidden from the accommodation network by NAT, but a device there that deliberately added a route through my server could still reach them. The rules show the right intent. Without a default `DROP` policy, they aren't enforced.
+
+A related issue is that the host's own management services, SSH on port 22, the Proxmox web interface on 8006, SPICE on 3128 and rpcbind on 111, all listen on every interface, and the Proxmox firewall is disabled. I tested whether the web interface could be reached from another device on the accommodation network with Tailscale switched off, and it couldn't, which suggests the network isolates clients from one another. That's a genuine mitigation, but it belongs to the accommodation provider. I can't see how it's configured, I can't change it, and it could change without notice. The host should enforce its own policy and make management reachable only over Tailscale, rather than relying on a control owned by someone else.
+
+Remote administration is also weaker than the rest of the design. SSH accepts password logins for root, X11 forwarding is enabled, and the Proxmox `root` account has no second factor. Tailscale limits who can reach these services, but the credentials themselves are the weakest layer.
+
+Two smaller findings concern access that was broader than it needed to be. The WireGuard tunnel I used for a game server was allowed to reach the entire internal network rather than the single container it served, and it stayed configured after the game server was retired. The lesson is to scope access to one host and port, and to remove it when the service it supported goes away. Within the tailnet, the default policy means every device, including a streaming box, can reach every service and the Proxmox management interface.
+
+Finally, every container runs its own SSH server, even though I administer containers from the host with `pct enter`. Several Docker images also follow `:latest` or nightly tags, which makes it harder to know exactly what is running and when it changed.
+
+### Encryption at Rest
+
+The drives aren't encrypted. Encrypting the system drive would mean entering a passphrase at every boot, or setting up TPM-based or network-based unlocking, which conflicts with running the server unattended. Encrypting the personal data on the storage pool is the more worthwhile and more practical option, because that's the data that matters if the hardware is stolen.
+
 
 ## Backup and Recovery
 
-To be documented.
+The backup arrangements are the least developed part of the homelab. Some important data is protected, but the containers themselves aren't backed up at all. This section records the current position accurately so that it can be measured against as it improves.
+
+### Current State
+
+| Data | Protection | Status |
+|---|---|---|
+| Important documents and photos | Manual copy kept on a separate, offline USB device | In place (manual) |
+| Excalidraw database | Automatic nightly SQLite backups at 04:00, written to the other physical drive | In place |
+| Custom touchscreen dashboard | Backed up, with restores tested | In place |
+| Container configuration and system disks | None, as no Proxmox backup jobs are configured | Not in place |
+| Media library (around 1.1 TiB) | None, treated as replaceable | Accepted risk |
+| Storage pool | No redundancy; a failed drive loses the files stored on it | Accepted risk, reduced by the offline copy |
+
+The data I'd actually miss, my documents and photos, has a copy on a USB device that's kept separate from the server. Because that device isn't permanently connected, ransomware or an accidental deletion on the server can't reach it. I update it roughly every two weeks, so at worst it's about a fortnight behind the server.
+
+Excalidraw is a small example of a principle I want to apply more widely. Its data lives on one drive and its nightly backups on the other, so a single drive failure can't take out both. I've also restored the touchscreen dashboard from backup, which is the only restore I've tested so far. A backup that has never been restored can't be relied upon, so testing restores is something I want to make routine.
+
+The biggest gap is that no container is backed up. If the NVMe drive failed, or an update broke a container, I'd have to rebuild and reconfigure each service by hand. Scheduled `vzdump` backups to a separate disk would fix this, and they're the first priority for improvement.
+
+### Drive Health
+
+`smartd` monitors the drives continuously. Their SMART data in December 2026 was:
+
+| Drive | Health | Power-on hours | Reallocated / pending sectors |
+|---|---|---|---|
+| WD Red Plus 6 TB (1) | Passed | 13,850 | 0 / 0 |
+| WD Red Plus 6 TB (2) | Passed | 15,050 | 0 / 0 |
+| Samsung PM961 256 GB NVMe | Passed | 1,879 (6% wear) | 0 media errors |
+
+Both hard drives are healthy, with no reallocated or pending sectors. With over 13,000 hours each, though, neither is new, which is another reason not to rely on the pool alone. At the moment `smartd` has nowhere to send alerts, so a developing fault would only be noticed if I checked manually.
+
+### Power and Physical Resilience
+
+The rack has surge protection but no UPS. A power cut would stop the server mid-write, which risks corrupting the ext4 filesystems or the LVM-thin pool. The hard drives also depend on their external 12 V supply, which is a single point of failure for the whole storage pool. Finally, the LVM-thin pool holding the container disks is about 86% full, and its disks are provisioned beyond its physical size. If it filled completely, writes would stop across every container at once, so its usage needs watching.
+
 
 ## Future Improvements
 
-To be documented.
+Nothing in this section is implemented yet. The improvements fall into three groups: hardening what already exists, adding new services, and broader security, privacy and resilience work. The order matters. I want backups, stronger authentication and an enforced firewall policy in place before adding any service that holds sensitive data. A password manager without tested backups, for example, would create more risk than it removes.
+
+### Hardening the Existing Environment
+
+These are ordered by how much risk each one removes against the effort involved.
+
+| Priority | Improvement | Benefit |
+|---|---|---|
+| 1 | Scheduled Proxmox `vzdump` backups of every container to a separate disk, and later to an external drive, with a test restore | Containers could be recovered after a failure, a bad update or ransomware, instead of being rebuilt by hand |
+| 2 | SSH hardening: key-based authentication, `PermitRootLogin prohibit-password` and X11 forwarding disabled | Removes password guessing as a way into the host |
+| 3 | Two-factor authentication on Proxmox, and a personal administrator account, with `root@pam` kept for emergencies | A stolen password alone would no longer give control of the hypervisor |
+| 4 | An enforced firewall policy: `FORWARD` set to `DROP`, and the Proxmox firewall enabled to allow the web interface and SSH only over Tailscale | The host would enforce its own boundaries instead of relying on the accommodation network's client isolation |
+| 5 | Removing the retired WireGuard tunnel, its forwarding rule and the two retired containers | Removes unused access and frees around 48 GB of thin-pool space |
+| 6 | A Tailscale access policy, for example letting the streaming box reach only Jellyfin and restricting management access to my desktop | Applies least privilege inside the tailnet |
+| 7 | Alerts from Proxmox, Uptime Kuma and `smartd`, sent by email or Discord | Outages and failing drives would be noticed when they happen, not when I next check |
+| 8 | Automatic security updates with `unattended-upgrades`, and pinned or tracked Docker image versions | Shortens the gap between a fix being released and being applied, and makes it clear what's running |
+| 9 | Removing SSH servers from containers, disabling `rpcbind`, and running the custom dashboard as a non-root user | Fewer listening services and less privilege |
+| 10 | A UPS with automatic, graceful shutdown | Protects the filesystems and thin pool during power cuts |
+
+### Planned Services
+
+| Service | Purpose | Design and security considerations |
+|---|---|---|
+| Nginx Proxy Manager | A single reverse proxy for every web service, with valid HTTPS certificates | Gives one consistent entry point in place of the current mix of plain HTTP ports and per-service Tailscale Serve. Certificates would be issued through a DNS challenge, so nothing needs to be exposed publicly. Only the proxy would be reachable from the tailnet, with backend ports closed off by firewall rules. |
+| Authentik | Identity provider for single sign-on and MFA across services | Enforces MFA once rather than per application, and lets me revoke access in one place. Through forward authentication, it can also protect applications with weak or no built-in login. It becomes a high-value target and a single point of failure, so it needs its own backups, an emergency access route and enough memory. |
+| Vaultwarden | Self-hosted password manager compatible with Bitwarden | The most sensitive service planned, so it comes last, once backups, HTTPS and stronger authentication are in place. It would be reachable only over Tailscale, with open registration disabled, the admin panel disabled or protected by a hashed token, and its data included in encrypted, tested backups. Vault contents are encrypted on the client, so the main risk is losing the data rather than exposing it. |
+| Paperless-ngx | Scanning, OCR and a searchable archive for personal documents | Would hold identity, financial and university documents, which makes it a strong case for encryption at rest and for inclusion in the offline copy. Tailnet-only, with its own storage folder bind-mounted. |
+| Linkwarden | Bookmark manager that saves archived copies of web pages | Lower sensitivity, but it fetches arbitrary web content, so it would have no storage access beyond its own folder. |
+
+The intended end state puts every web service behind the reverse proxy and single sign-on, all reached over Tailscale and all covered by scheduled backups.
+
+```mermaid
+flowchart LR
+    CLIENTS["My devices"] -->|"Tailscale (MFA via identity provider)"| NPM["Nginx Proxy Manager<br/>HTTPS for internal domain names"]
+    DNS["Internal DNS resolver<br/>(pushed via Tailscale)"] -.->|"name resolution"| CLIENTS
+    NPM -->|"forward authentication"| AUTH["Authentik<br/>SSO and MFA"]
+    NPM --> APPS["Jellyfin, Nextcloud,<br/>Paperless-ngx, Linkwarden and others"]
+    NPM --> VW["Vaultwarden"]
+    BK["Scheduled backups<br/>and external drive"] -.->|"protects"| APPS
+    BK -.->|"protects"| VW
+    BK -.->|"protects"| AUTH
+```
+
+### Security, Privacy and Resilience
+
+| Improvement | Benefit |
+|---|---|
+| An internal DNS resolver with encrypted upstream queries and blocking of malicious and tracking domains, pushed to my devices through Tailscale | Lookups can't be read on the accommodation network, and services get proper names, which the reverse proxy and certificates rely on |
+| Verifying the VPN kill switch for qBittorrent and slskd, by binding each to its VPN interface and testing for IP and DNS leaks | A VPN only protects privacy if traffic can't fall back to the normal connection when the tunnel drops. Testing turns an assumption into a verified control |
+| Tailscale device approval, key expiry and Tailnet Lock | A stolen or unexpected device couldn't join the tailnet, even with a valid login |
+| Scanning container images with Trivy, and update notifications with Diun | Shows which images carry known vulnerabilities and when updates are available, without updating blindly |
+| A hardening baseline with Lynis, repeated after each change | Gives a measurable record of improvement over time |
+| Centralised logging and a SIEM such as Wazuh, once memory allows | Brings host, container and authentication logs into one place with alerting, and gives hands-on experience of the tooling used in security operations |
+| Proxmox Backup Server, ideally on separate hardware | Deduplicated, encrypted and verifiable backups with restore testing built in |
+| An encrypted off-site copy of irreplaceable data, for example with `restic` to cloud storage | Protects against theft, fire or loss of the building, which the local USB copy can't. The provider couldn't read the data |
+| Encrypting the personal data on the storage pool | Protects the most sensitive files if the hardware is stolen |
+| An isolated security lab network: a separate internal bridge with no route to the services or the internet | Somewhere to run deliberately vulnerable machines and practise attack and defence techniques without risking personal data |
+| Upgrading memory to the board's 32 GB maximum | Removes the current memory pressure and makes room for the lab network, Authentik and a SIEM |
+| A dedicated network card, using the Intel I350 or the M.2 2.5 GbE adapter I already own | Would allow physically separate networks, though it would mean finding room alongside the HBA or changing hardware |
+| Keeping sanitised configuration files in this repository, such as network, container and Compose definitions with secrets removed | Makes the setup reproducible and documents changes over time through version control |
+| A written recovery runbook for the host and each service | Makes recovery a procedure I can follow under pressure rather than something to work out at the time |
+
